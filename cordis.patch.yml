@@ -1,16 +1,58 @@
-# The bundle patch for dsh-llm-retry-upstream-400: one inserted loader row.
+# dsh-llm-retry-upstream-400 — 组合包补丁
 #
-# Loaded when this package is installed as a profile bundle
-# (`dsh plugin --profile desktop add link:E:/mygit/dsh-400`), the row joins the
-# composition after the shipped layers, so its `agent/request-error` listener
-# runs after `@deepseek-ai/dsh-llm-retry` has had its own say.
+# 本文件由 package.json 的 dsh.bundle.patch 声明，是 app-boot 拼进组合的“被安装层”。
+# 插件页 / 插件管理器 / `dsh plugin --profile <p> add <仓库路径>` 把本包装进 profile
+# 的 node_modules 之后，这一层就会自动出现，不需要再手写 file: URL 行。
+#
+# 约定：
+#   - 行名必须等于包名（dsh-llm-retry-upstream-400），loader 才能从 profile 的
+#     node_modules 解析到 lib/index.js；
+#   - 只在本文件 insert 一次。要改参数不要改这里，用
+#     `node scripts/install.mjs --delay-ms 3000 --max-retries 6`
+#     在 profile 的 cordis.patch.yml 写一条同 id 的 config 覆盖行
+#     （再 insert 一次会 already queued）。
+#
+# 规则优先级：idle-timeout → request-timeout → server-error → upstream-400。
+
 - insert:
     - id: llm-retry-upstream-400
-      name: 'dsh-llm-retry-upstream-400'
+      name: dsh-llm-retry-upstream-400
       config:
         enabled: true
+        prepend: true
+        # upstream-400：网关自己上游抖动时回 400: {"message":"Upstream error (request id: ...)"}
         delayMs: 5000
         maxRetries: 12
         statuses: [400]
         codes: [INVALID_REQUEST]
         matchPattern: 'upstream\s+error\s*\(\s*request\s*id'
+        # pi-ai 流空闲超时：pi-ai stream idle timeout after 300000ms → 等 10 秒重跑
+        idleTimeout:
+          enabled: true
+          delayMs: 10000
+          maxRetries: 12
+          codes: [TIMEOUT, TRANSPORT, PI_AI_ERROR]
+          matchPattern: 'idle[\s_-]*time[\s_-]*out'
+        # Request timed out → 等 60 秒，先探测网络，探测不通就不重试
+        requestTimeout:
+          enabled: true
+          delayMs: 60000
+          maxRetries: 10
+          codes: [TIMEOUT, TRANSPORT, PI_AI_ERROR]
+          matchPattern: 'request[\s_-]*tim(?:e|ed)?[\s_-]*out'
+          probe: true
+        # 服务端 5xx → 等 2 分钟重跑
+        serverError:
+          enabled: true
+          delayMs: 120000
+          maxRetries: 6
+          codes: [SERVER]
+          minStatus: 500
+          maxStatus: 599
+        # 网络可达性探测：auto = tcp → ping → dns，任一通即视为在线
+        networkProbe:
+          method: auto
+          timeoutMs: 3000
+          tcpTargets: ['api.deepseek.com:443', '1.1.1.1:443', '223.5.5.5:443']
+          pingTargets: ['1.1.1.1', '223.5.5.5', '8.8.8.8']
+          dnsHosts: ['www.baidu.com']

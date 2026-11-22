@@ -1,114 +1,234 @@
 # dsh-llm-retry-upstream-400
 
-当模型请求因为上游网关的 **400** 错误失败时，等待 **5 秒**自动重跑同一个步骤的 DSH 插件。
+当模型请求以**上游瞬时故障**结束时，按失败形态等待不同的固定时长，然后自动重跑同一个步骤的 DSH 插件。
 
 ```
-400: {"message":"Upstream error (request id: 20261105-...)"}
+400: {"message":"Upstream error (request id: 20261105-...)"}   → 等 5 秒重跑
+pi-ai stream idle timeout after 300000ms                      → 等 10 秒重跑
+Request timed out                                             → 等 60 秒，探通网络才重跑
+500 / 502 / 503 / 504 …（服务端错误）                          → 等 2 分钟重跑
 ```
 
-这类错误由 OpenAI 兼容网关在自身上游短暂不可用时返回。请求本身没有错，重发通常立刻成功；但适配器会把它归类为 `INVALID_REQUEST`（永久性错误），于是 `@deepseek-ai/dsh-llm-retry` 的默认重试策略直接放弃，整轮对话结束。本插件补上这一段恢复逻辑。
+这些错误都不是“请求本身有错”，但 `@deepseek-ai/dsh-llm-retry` 会按 provider 的 `retryPolicy` 直接放弃：`INVALID_REQUEST` 不在 `retryableCodes` 里，`TIMEOUT`/`SERVER` 虽有重试但只是 500ms 起、指数退避、10 秒封顶的短退避，扛不住这类分钟级抖动。本插件补上这一段恢复逻辑。
 
 ## 工作方式
 
 `agent/request-error` 是 agent loop 在一步模型请求以失败终态结束时的瀑布流扩展点：监听器返回 `{ kind: 'retry' }` 且不调用 `next()`，loop 就会在同一个未关闭的轮次里重跑失败的步骤（沿用同一份持久化历史）。
 
-本插件只注册一个监听器：
+本插件只注册一个监听器，带四条规则，**按顺序取第一条命中**：
 
-1. 匹配失败事实：消息命中 `matchPattern`（默认 `upstream\s+error\s*\(\s*request\s*id`），且失败码在 `codes` 中（默认 `INVALID_REQUEST`），且 HTTP 状态在 `statuses` 中（默认 `400`；状态取自失败事实，没有时从 `400: {...}` 这样的消息前缀里读，读不到则不因状态拒绝）。
-2. 命中后先发一条 `warn` 日志，再等待 `delayMs`（默认 5000ms）；等待可被轮次取消或插件卸载立即打断。
-3. 等待结束且未取消，返回 `{ kind: 'retry' }`。
-4. 其余任何失败都原样交给下一个监听器（`next()`），不影响既有策略。
+| 优先级 | 规则 id | 匹配 | 等待 | 额外条件 |
+| --- | --- | --- | --- | --- |
+| 1 | `idle-timeout` | 消息匹配 `idle time out`（`pi-ai stream idle timeout after 300000ms`） | `10000ms` | 无 |
+| 2 | `request-timeout` | 消息匹配 `request timed out` / `request timeout` | `60000ms` | 等待后探网络，探不通**不重试** |
+| 3 | `server-error` | HTTP 5xx（先取失败事实的 `status`，没有则从消息文本反推） | `120000ms` | 无 |
+| 4 | `upstream-400` | 消息命中 `upstream error (request id`，且码是 `INVALID_REQUEST`、状态是 400 | `5000ms` | 无 |
 
-重试预算按 `会话:轮次:步骤` 计数，默认 `maxRetries: 12`（约 60 秒）。预算耗尽后插件把失败交回下游，由原来的错误处理路径收尾，不会无限重试。
+匹配细节：
+
+- 消息匹配是**大小写不敏感正则**，默认源串可在 `matchPattern` 里改（网关换文案时改这里）。
+- `idle-timeout` / `request-timeout` 还要求失败码属于 `TIMEOUT`、`TRANSPORT`、`PI_AI_ERROR` 之一——pi-ai 的 `classifyPiAiError` 把 `time(?:d)?\s*out` 归为 `TIMEOUT`，把流提前结束归为 `TRANSPORT`，把未识别错误归为 `PI_AI_ERROR`，所以这三类都能接住；`codes: []` 可关掉码过滤。
+- `server-error` 的判定：**有状态就用状态**（`500 ≤ status ≤ 599`），没状态才退回看失败码是不是 `SERVER`。这条写死成“状态优先”，是为了避免把一条 400 但文案里带 `5000 tokens` 的请求当成服务端错误重试两分钟。
+- `upstream-400` 保持原行为：状态缺失时仍按文案放行（有些适配器会丢 status，严格要求会漏掉本插件存在的理由），只有“状态存在且不是 400”才拒绝。
+
+命中之后：
+
+1. 先发一条 `warn` 日志（规则名、provider、turn/step、第几次、上限、等待毫秒数）；
+2. 等待 `delayMs`，**可被轮次取消或插件卸载立即打断**；
+3. `request-timeout` 额外跑一次网络探测（见下），探测不通就 `next()` 把失败交回下游处理路径；
+4. 等待结束且未取消、探测通过，返回 `{ kind: 'retry' }`。
+
+其余任何失败都原样交给下一个监听器（`next()`），不影响既有策略。
+
+重试预算按 `${规则}:${会话}:${轮次}:${步骤}` 分别计数，所以同一 step 上的 5xx 重试不会吃掉 idle-timeout 的配额。默认预算：`upstream-400` 12 次、`idle-timeout` 12 次、`request-timeout` 10 次、`server-error` 6 次（≈ 60s / 120s / 10min / 12min）。预算耗尽后插件把失败交回下游，由原来的错误处理路径收尾，不会无限重试。
+
+**监听器默认 prepend**：排在 `dsh-llm-retry` 之前。原因是 `dsh-llm-retry` 对 `TIMEOUT`/`SERVER` 有自己的短退避策略，若它先跑就会用 500ms×5 的重试抢走这些失败，本插件的分钟级等待永远轮不到。prepend 之后，本插件只接管自己声明的那几种形态，其余失败 `next()` 下去照旧交给它。`prepend: false` 可退回原来的顺序。
 
 插件不产生任何模型可见内容：没有提示词片段、没有工具、没有会话事件，重试对模型不可见，请求前缀保持可复用。
 
+## 网络探测（`request-timeout` 用）
+
+`Request timed out` 常常是“本机没网/代理挂了”而不是服务端抖动，所以重试前先确认能不能上网。`networkProbe.method` 四档：
+
+| 方法 | 做法 | 说明 |
+| --- | --- | --- |
+| `auto`（默认） | 先 TCP，再 ICMP，最后 DNS，**任一成功即视为在线** | 覆盖面最广 |
+| `tcp` | 对 `tcpTargets` 逐个 `connect()` | 最可靠：ICMP 在很多云/内网被过滤 |
+| `ping` | 调系统的 `ping -n 1`（Windows）/ `-c 1`（POSIX） | 依赖系统二进制与 ICMP 放行 |
+| `dns` | 解析 `dnsHosts` | 只能证明解析器可达 |
+
+默认目标：`api.deepseek.com:443`、`1.1.1.1:443`、`223.5.5.5:443`（TCP）；`1.1.1.1`、`223.5.5.5`、`8.8.8.8`（ICMP）；`www.baidu.com`（DNS）。每步 `timeoutMs: 3000`，探测本身也受轮次取消信号约束——turn 被中断就立刻停，不再继续探。
+
+实测：本机在线时 `auto` 在 32ms 内由 `api.deepseek.com:443` 判定在线；把目标换成不可路由地址时按 `timeoutMs` 收敛（300ms 配置实测 303ms）并判为离线。
+
 ## 安装
 
-### 方式一：写进 profile 的 patch 层（推荐，零依赖、零网络）
+本包是一个**组合包（bundle）**：`package.json` 里声明了 `dsh.bundle.patch`，仓库自带 `cordis.patch.yml`，DSH 自己的插件功能可以直接读这个仓库并安装，不再只有手写 `file:` URL 一条路。
+
+### 方式一：用 DSH 的插件安装（推荐）
 
 ```powershell
-# 先看会改成什么
-node scripts/install.mjs --dry-run
-
-# 写入 $DSH_PROFILE_DIR/cordis.patch.yml（自动备份原文件）
-node scripts/install.mjs
-
-# 调整延迟 / 预算
-node scripts/install.mjs --delay-ms 3000 --max-retries 6
-
-# 卸载
-node scripts/install.mjs --uninstall
+# CLI：把本仓库作为组合包装进 profile 的依赖，并自动选中为 bundle 层
+dsh plugin --profile desktop add E:\mygit\dsh-400
 ```
 
-插件行以 `file:` URL 指向本仓库的 `lib/index.js`（`inserted plugin names may be absolute filesystem paths, file URLs, or package specifiers`），因此不需要 `pnpm`、不需要发布、移动仓库后需要重新执行安装脚本。
+`link:` 前缀可选（`add link:E:\mygit\dsh-400` 同样可用）。安装动作会：
 
-Desktop profile 默认开启 HMR，保存 patch 后运行中的实例会重新组合并加载该行；如果没生效，重启 DSH。
+1. 在 profile 的 `package.json` 写入 `"dsh-llm-retry-upstream-400": "link:E:/mygit/dsh-400"`；
+2. 把它追加到 `dsh.profile.bundles`，于是 `cordis.patch.yml` 这一层被拼进组合；
+3. 让 `llm-retry-upstream-400` 行以**包名**（而不是绝对路径）解析，仓库搬家后只要重装/重链接就仍然有效。
 
-### 方式二：作为 profile bundle 安装
+Web 侧同样是这条路径：侧边栏**插件**页 → 安装 → 填入本仓库的绝对路径（`E:\mygit\dsh-400`）。插件管理器要求给绝对路径、且 `package.json` 必须声明 `dsh.bundle`（本包已满足），否则会以 `not-a-bundle` 拒绝。
 
-`cordis.patch.yml` 已按 bundle 规范声明了一份插入行：
+组合包装好之后，参数用同目录的脚本写一条覆盖行：
 
 ```powershell
-dsh plugin --profile desktop add link:E:\mygit\dsh-400
+node scripts/install.mjs --dry-run              # 先看会改成什么（自动识别 bundle 模式）
+node scripts/install.mjs                        # 写入全部四条规则的显式配置
+node scripts/install.mjs --server-delay-ms 90000 --server-max-retries 4
+node scripts/install.mjs --no-probe             # Request timed out 不再探网络，直接重试
+node scripts/install.mjs --uninstall            # 只摘掉覆盖行，依赖和 bundle 选择保留
 ```
 
-bundle 方式会在 profile 的 `package.json` 里留下依赖，适合长期分发；本机自用建议用方式一。
+bundle 模式下脚本写的是 `- id: llm-retry-upstream-400 / name: dsh-llm-retry-upstream-400` 的**覆盖行**（覆盖 bundle 层那条 insert 的 config），不会二次 insert，因此不会 `already queued`。
+
+### 方式二：直接写成 `file:` URL 行（零依赖、零网络）
+
+不用装包，直接把仓库当模块导入：
+
+```powershell
+node scripts/install.mjs --mode file --dry-run
+node scripts/install.mjs --mode file
+```
+
+这条行是 `name: 'file:///E:/mygit/dsh-400/lib/index.js'`。优点是不进 `node_modules`、不动 lockfile；代价是仓库移动/改名后行会失效，需要重跑脚本。
+
+Desktop profile 默认开启 HMR，保存 patch 后运行中的实例会重新组合并加载；如果没生效，重启 DSH。
+
+### 装完怎么确认
+
+```powershell
+dsh --profile desktop --dump-config | Select-String 'llm-retry-upstream-400' -Context 0,40
+```
+
+`--dump-config` 与真正启动走的是同一套组合算法，所以 dump 里出现且只有一行 `llm-retry-upstream-400`，就等于启动时会挂载同一行（config 值以上面这条覆盖行为准）。
 
 ## 配置
+
+### 顶层
 
 | 键 | 默认值 | 说明 |
 | --- | --- | --- |
 | `enabled` | `true` | 关掉后插件只记一条 info 日志，不注册监听器。 |
-| `delayMs` | `5000` | 重跑前的等待毫秒数，`0` 表示立即重跑。 |
-| `maxRetries` | `12` | 每个 `会话:轮次:步骤` 的重试上限，`0` 表示不重试。 |
-| `statuses` | `[400]` | 参与匹配的 HTTP 状态码；空数组表示不按状态过滤。 |
-| `codes` | `['INVALID_REQUEST']` | 参与匹配的失败码；空数组表示不按失败码过滤。 |
-| `matchPattern` | `upstream\s+error\s*\(\s*request\s*id` | 大小写不敏感的正则表达式源串，匹配失败消息。 |
+| `prepend` | `true` | 监听器排在 `dsh-llm-retry` 之前；`false` 则排在其后。 |
+| `delayMs` | `5000` | `upstream-400` 规则的重跑前等待，`0` 表示立即重跑。 |
+| `maxRetries` | `12` | `upstream-400` 规则的重试上限，`0` 表示不重试。 |
+| `statuses` | `[400]` | `upstream-400` 参与的 HTTP 状态码；空数组不按状态过滤。 |
+| `codes` | `['INVALID_REQUEST']` | `upstream-400` 参与的失败码；空数组不按码过滤。 |
+| `matchPattern` | `upstream\s+error\s*\(\s*request\s*id` | `upstream-400` 的正则源串。 |
 
-未知键、越界数值、非法正则都会让插件在加载时报错，而不是静默忽略。
+### `idleTimeout`
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 关掉后 idle 超时不再被本插件接管。 |
+| `delayMs` | `10000` | 重跑前等待。 |
+| `maxRetries` | `12` | 重试上限。 |
+| `codes` | `['TIMEOUT','TRANSPORT','PI_AI_ERROR']` | 参与匹配的失败码；空数组不按码过滤。 |
+| `matchPattern` | `idle[\s_-]*time[\s_-]*out` | 匹配 `pi-ai stream idle timeout after 300000ms`。 |
+
+### `requestTimeout`
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 关掉后 `Request timed out` 不再被本插件接管。 |
+| `delayMs` | `60000` | 重跑前等待（一分钟）。 |
+| `maxRetries` | `10` | 重试上限。 |
+| `codes` | `['TIMEOUT','TRANSPORT','PI_AI_ERROR']` | 参与匹配的失败码。 |
+| `matchPattern` | `request[\s_-]*tim(?:e|ed)?[\s_-]*out` | 匹配 `Request timed out` / `request timeout`。 |
+| `probe` | `true` | 等待后是否先探网络；探不通就不重试。 |
+
+### `serverError`
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 关掉后 5xx 不再被本插件接管。 |
+| `delayMs` | `120000` | 重跑前等待（两分钟）。 |
+| `maxRetries` | `6` | 重试上限。 |
+| `codes` | `['SERVER']` | **消息里读不到状态时**用作回退判定的失败码。 |
+| `minStatus` | `500` | 参与匹配的最低状态码。 |
+| `maxStatus` | `599` | 参与匹配的最高状态码（必须大于 `minStatus`）。 |
+
+### `networkProbe`
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `method` | `auto` | `auto` / `tcp` / `ping` / `dns`。 |
+| `timeoutMs` | `3000` | 单个探测步骤的超时。 |
+| `tcpTargets` | `['api.deepseek.com:443','1.1.1.1:443','223.5.5.5:443']` | TCP 探测目标，必须是 `host:port`。 |
+| `pingTargets` | `['1.1.1.1','223.5.5.5','8.8.8.8']` | ICMP 目标。 |
+| `dnsHosts` | `['www.baidu.com']` | DNS 探测目标。 |
+
+未知键、越界数值、非法正则、非法 `host:port`、`minStatus >= maxStatus` 都会让插件在加载时报错，而不是静默忽略。嵌套节的未知键也会单独报出完整路径，例如 `unknown key "idleTimeout.delay"`。
+
+只写顶层那四条旧键时行为完全不变（`delayMs`/`maxRetries`/`statuses`/`codes`/`matchPattern` 仍只作用于 `upstream-400`），新规则按各自默认值生效。
 
 ## 与 `dsh-llm-retry` 的关系
 
-`dsh-llm-retry` 是 provider 路由上的重试执行器，策略写在每个 provider 的 `retryPolicy` 里。本插件是同一瀑布流里排在它之后的补充规则，专门覆盖它按设计放弃的 400 上游错误：
+`dsh-llm-retry` 是 provider 路由上的重试执行器，策略写在每个 provider 的 `retryPolicy` 里。本插件是同一瀑布流里**排它前面**的补充规则：
 
-- 目标错误码不在 provider 的 `retryableCodes` 里 → `dsh-llm-retry` 调用 `next()`，本插件接手。
-- provider 配置成 `mode: always` → `dsh-llm-retry` 先重试，本插件不会重复触发。
-- 也可以不用本插件，直接把 provider 的 `retryableCodes` 加上 `INVALID_REQUEST`；代价是所有 400（模型不存在、参数错误等）都会被重试，且延迟走指数退避而不是固定 5 秒。
+- 目标错误码不在 provider 的 `retryableCodes` 里 → `dsh-llm-retry` 会 `next()` 放弃，本插件在它之前就已接手。
+- provider 配置成 `mode: always` → 本插件仍先跑；它不认的失败原样 `next()` 下去，由 `always` 策略继续。
+- 对 `TIMEOUT`/`SERVER` 这类两边都想要的失败，prepend 保证本插件的分钟级等待优先；想交回 `dsh-llm-retry` 的指数退避，把对应规则 `enabled: false` 即可。
+- 也可以不用本插件，直接把 provider 的 `retryableCodes` 加上 `INVALID_REQUEST`、把 `backoff` 调大；代价是所有 400（模型不存在、参数错误等）都会被重试，而且没有一个“探不通网络就不重试”的闸门。
 
 ## 验证
 
 ```powershell
-# 单元测试：匹配规则、预算、取消、卸载、非法配置（不依赖 DSH 运行实例）
+# 单元测试：默认值、规则分类、各自预算、网络探测策略、取消、卸载、非法配置（29 项）
 node test/plugin.test.mjs
 
-# 集成测试：在真实 Cordis 运行时上挂载插件并派发 agent/request-error 瀑布流
+# 集成测试：在真实 Cordis 运行时上挂载插件并派发 agent/request-error 瀑布流（10 项）
 node test/integration.test.mjs
 
-# 校验 patch 文件结构（需要 ref/js-yaml，随仓库提供）
+# 校验 patch 文件结构（需要 ref/js-yaml，随仓库提供）；bundle / file 两种行都认
 node scripts/validate-patch.mjs "$env:DSH_PROFILE_DIR\cordis.patch.yml" --expect-row
 ```
 
-`ref/` 是从本机 DeepSeek Harness 安装包里抽出的 Cordis / js-yaml 副本，只供离线测试使用，不参与插件运行；插件自身零运行时依赖。想重新抽取时用 `tools/asar.mjs`。
+`ref/` 是从本机 DeepSeek Harness 安装包里抽出的 Cordis / js-yaml 副本，只供离线测试使用，不参与插件运行；插件自身零运行时依赖（网络探测只用 Node 内置的 `node:net`、`node:dns`、`node:child_process`）。想重新抽取时用 `tools/asar.mjs`。
 
-真实环境验证：出现该错误后，运行日志里会出现 `llm-retry-upstream-400: upstream 400 from provider "yjs" at turn 1 step 1; retry 1/12 in 5000ms`，同一轮次在 5 秒后重新发起请求。
+真实环境验证：出现对应错误后，运行日志里会出现下列之一，同一轮次在等待后重新发起请求。
+
+```
+llm-retry-upstream-400: upstream 400 from provider "yjs" at turn 1 step 1; retry 1/12 in 5000ms
+llm-retry-upstream-400: pi-ai stream idle timeout from provider "yjs" at turn 1 step 1; retry 1/12 in 10000ms
+llm-retry-upstream-400: request timed out from provider "yjs" at turn 1 step 1; retry 1/10 in 60000ms, the network probe gates the retry
+llm-retry-upstream-400: server-side failure from provider "yjs" at turn 1 step 1; retry 1/6 in 120000ms
+llm-retry-upstream-400: network reachable via tcp api.deepseek.com:443; retrying the request-timeout failure
+llm-retry-upstream-400: network probe failed after the 60000ms wait (tcp api.deepseek.com:443 → fail, ping 1.1.1.1 → fail, dns www.baidu.com → fail); delegating the failure without retrying
+```
 
 ## 文件结构
 
 | 路径 | 作用 |
 | --- | --- |
-| `lib/index.js` | 插件本体（纯 ESM，零依赖）：配置校验、匹配、可取消等待、重试决策 |
-| `cordis.patch.yml` | 作为 profile bundle 安装时使用的插入行 |
-| `scripts/install.mjs` | 把受管插入行写入/移除 profile 的 `cordis.patch.yml`，自动备份 |
-| `scripts/validate-patch.mjs` | 离线校验 patch 结构与插件行 |
-| `test/plugin.test.mjs` | 单元测试（14 项） |
-| `test/integration.test.mjs` | 真实 Cordis 运行时集成测试（6 项） |
+| `lib/index.js` | 插件本体（纯 ESM，零依赖）：配置校验、四条规则、可取消等待、网络探测、重试决策 |
+| `package.json` | 包身份 + `dsh.bundle.patch` 声明——插件管理器据此把它当成可安装的组合包 |
+| `cordis.patch.yml` | bundle 层：安装后被 app-boot 拼进组合的那一条 insert 行（按包名解析） |
+| `scripts/install.mjs` | 写/摘 profile patch 层的受管块；自动识别 bundle 模式（覆盖行）与 file 模式（`file:` URL 行），自动备份 |
+| `scripts/validate-patch.mjs` | 离线校验 patch 结构与插件行（bundle 行与 file 行都校验） |
+| `test/plugin.test.mjs` | 单元测试（29 项） |
+| `test/integration.test.mjs` | 真实 Cordis 运行时集成测试（10 项） |
 | `tools/asar.mjs` | 从 `app.asar` 列举/抽取参考文件的小工具 |
-
 
 ## 已知边界
 
 - 只在 agent loop 的步骤边界重试；直接调用 `ctx.llm.stream()` 的消费者仍是单次尝试。
 - 重启进程后重试预算清零（计数保存在内存里），一次崩溃的轮次本来也不会被恢复执行。
-- 匹配的是消息文本和状态码；网关若改变错误文案，需要调整 `matchPattern`。
-- `lib/index.js` 为纯 ESM、无运行时依赖；移动仓库后 `file:` 行会失效，重新执行安装脚本即可。
+- 匹配的是消息文本、失败码与状态码；网关若改变错误文案，需要调整对应的 `matchPattern`。
+- `server-error` 覆盖 5xx 全段，包含 `504`；若某个 provider 用 5xx 表达不可重试的语义，把该规则关掉或用 `minStatus`/`maxStatus` 收窄。
+- 网络探测只回答“本机能不能上网”，不判断**目标 provider 是否可达**；需要更强的判断就把 `tcpTargets` 换成 provider 的域名与端口。
+- `ping` 策略依赖系统 `ping` 二进制（Windows 用 `-n/-w`，POSIX 用 `-c/-W`）；容器里没有 `ping` 时该策略恒为 fail，`auto` 会自动落到 TCP/DNS。
+- `lib/index.js` 为纯 ESM、无运行时依赖；`file:` 模式的行在仓库移动或改名后失效（重跑脚本即可），bundle 模式则是 `link:` 依赖，仓库移动后需要重新 `add`/`install` 一次。
+- 仓库以 `link:` 装进 profile 时，宿主会把它当成本地包；改 `lib/index.js` 需要重启 DSH 才会加载新代码（HMR 只重载 patch 与 bundle 组合，不重载已导入的模块实例）。
+- 把本包当 bundle 装进 profile 后，bundle 层与 patch 层各提到一次同一个 id 时，**patch 层必须是覆盖行**（`id` + `name` + `config`，不含 `insert`）；再 insert 一次会让该 id 在组合里出现两次。

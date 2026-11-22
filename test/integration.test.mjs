@@ -9,6 +9,7 @@
  */
 import test from 'node:test'
 import assert from 'node:assert/strict'
+import net from 'node:net'
 
 const cordisUrl = new URL('../ref/node_modules/@deepseek-ai/cordis/lib/index.js', import.meta.url)
 const { Context } = await import(cordisUrl.href)
@@ -75,7 +76,7 @@ test('a later listener still sees the failure after this plugin delegates', asyn
   assert.deepEqual(decision, { kind: 'retry' }, 'this plugin handles it first')
 
   const other = await ctx.waterfall(ctx, 'agent/request-error', payload({
-    failure: { message: '500: internal error', code: 'SERVER' },
+    failure: { message: '401: unauthorized', code: 'AUTH' },
   }), () => ({ kind: 'downstream' }))
   assert.deepEqual(other, { kind: 'downstream' })
   await fiber.dispose()
@@ -114,5 +115,101 @@ test('a disabled plugin registers no listener', async () => {
   await fiber
   const decision = await ctx.waterfall(ctx, 'agent/request-error', payload(), () => ({ kind: 'downstream' }))
   assert.deepEqual(decision, { kind: 'downstream' })
+  await fiber.dispose()
+})
+
+/** Config that keeps every shape-specific rule fast enough for a test run. */
+function fastConfig(overrides = {}) {
+  return {
+    delayMs: 5,
+    idleTimeout: { delayMs: 5 },
+    requestTimeout: { delayMs: 5, probe: false },
+    serverError: { delayMs: 5 },
+    ...overrides,
+  }
+}
+
+test('retries the pi-ai stream idle timeout shape', async () => {
+  const ctx = new Context()
+  const fiber = ctx.plugin(plugin, fastConfig())
+  await fiber
+
+  const decision = await ctx.waterfall(ctx, 'agent/request-error', payload({
+    failure: { message: 'pi-ai stream idle timeout after 300000ms', code: 'TIMEOUT' },
+  }), () => ({ kind: 'downstream' }))
+
+  assert.deepEqual(decision, { kind: 'retry' })
+  await fiber.dispose()
+})
+
+test('retries an HTTP 5xx reported structurally and by message', async () => {
+  const ctx = new Context()
+  const fiber = ctx.plugin(plugin, fastConfig())
+  await fiber
+
+  const structural = await ctx.waterfall(ctx, 'agent/request-error', payload({
+    failure: { message: 'internal error', code: 'SERVER', status: 503 },
+  }), () => ({ kind: 'downstream' }))
+  assert.deepEqual(structural, { kind: 'retry' })
+
+  const textual = await ctx.waterfall(ctx, 'agent/request-error', payload({
+    failure: { message: '500: internal server error', code: 'SERVER' },
+  }), () => ({ kind: 'downstream' }))
+  assert.deepEqual(textual, { kind: 'retry' })
+
+  await fiber.dispose()
+})
+
+test('a request timeout retries only when the network probe succeeds', async () => {
+  const ctx = new Context()
+  const server = await new Promise((resolve) => {
+    const listener = net.createServer(() => {})
+    listener.listen(0, '127.0.0.1', () => resolve(listener))
+  })
+  const port = server.address().port
+
+  const online = new Context()
+  const onlineFiber = online.plugin(plugin, fastConfig({
+    requestTimeout: { delayMs: 5, probe: true },
+    networkProbe: { method: 'tcp', timeoutMs: 500, tcpTargets: [`127.0.0.1:${port}`] },
+  }))
+  await onlineFiber
+  const reached = await online.waterfall(online, 'agent/request-error', payload({
+    failure: { message: 'Request timed out', code: 'TIMEOUT' },
+  }), () => ({ kind: 'downstream' }))
+  assert.deepEqual(reached, { kind: 'retry' }, 'reachable network retries')
+  await onlineFiber.dispose()
+
+  await new Promise((resolve) => server.close(resolve))
+
+  const offline = new Context()
+  const offlineFiber = offline.plugin(plugin, fastConfig({
+    requestTimeout: { delayMs: 5, probe: true },
+    networkProbe: { method: 'tcp', timeoutMs: 300, tcpTargets: ['127.0.0.1:1'] },
+  }))
+  await offlineFiber
+  const blocked = await offline.waterfall(offline, 'agent/request-error', payload({
+    failure: { message: 'Request timed out', code: 'TIMEOUT' },
+  }), () => ({ kind: 'downstream' }))
+  assert.deepEqual(blocked, { kind: 'downstream' }, 'no network means no retry')
+  await offlineFiber.dispose()
+})
+
+test('prepends so its rules run before an already registered retry listener', async () => {
+  const ctx = new Context()
+  const order = []
+  ctx.on('agent/request-error', (input, next) => {
+    order.push('later')
+    return next()
+  })
+  const fiber = ctx.plugin(plugin, fastConfig())
+  await fiber
+
+  const decision = await ctx.waterfall(ctx, 'agent/request-error', payload({
+    failure: { message: 'pi-ai stream idle timeout after 300000ms', code: 'TIMEOUT' },
+  }), () => ({ kind: 'downstream' }))
+
+  assert.deepEqual(decision, { kind: 'retry' })
+  assert.deepEqual(order, [], 'the prepended listener answered first')
   await fiber.dispose()
 })

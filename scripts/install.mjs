@@ -1,16 +1,29 @@
 #!/usr/bin/env node
 /**
- * Install (or remove) the dsh-llm-retry-upstream-400 row in a DSH profile's
+ * Write (or remove) the managed `llm-retry-upstream-400` row in a DSH profile's
  * `cordis.patch.yml`.
  *
- * The row inserts one plugin whose name is a `file:` URL, so no package
- * installation or network access is involved: the running profile composes the
- * row, imports the module straight from this checkout, and hot-reloads on save.
+ * Two modes, picked automatically:
+ *
+ *   bundle — the profile already depends on this repo as a combination bundle
+ *            (`dsh plugin --profile <p> add link:<this repo>` or the Plugins page).
+ *            The bundle ships its own patch layer (`cordis.patch.yml` +
+ *            `package.json` → `dsh.bundle.patch`), so this script only writes an
+ *            **override row** (same id, same name, tuned config) on top of it.
+ *   file   — nothing is installed in the profile. The row inserts the plugin by
+ *            `file:` URL straight from this checkout, so no pnpm and no network.
  *
  * Usage:
- *   node scripts/install.mjs                  # install/update into $DSH_PROFILE_DIR
- *   node scripts/install.mjs --delay-ms 3000  # change the retry delay
- *   node scripts/install.mjs --uninstall      # remove the row again
+ *   node scripts/install.mjs                       # auto mode into $DSH_PROFILE_DIR
+ *   node scripts/install.mjs --delay-ms 3000       # upstream-400 rule delay
+ *   node scripts/install.mjs --max-retries 6       # upstream-400 / idle-timeout budget
+ *   node scripts/install.mjs --idle-delay-ms 8000  # pi-ai idle-timeout delay
+ *   node scripts/install.mjs --request-delay-ms 45000 --request-max-retries 8
+ *   node scripts/install.mjs --server-delay-ms 90000 --server-max-retries 4
+ *   node scripts/install.mjs --no-probe            # request timeout retries without probing
+ *   node scripts/install.mjs --mode file           # force the file: URL rows
+ *   node scripts/install.mjs --mode bundle         # force the override rows
+ *   node scripts/install.mjs --uninstall           # remove the managed block
  *   node scripts/install.mjs --profile-dir <dir> --dry-run
  */
 
@@ -18,9 +31,10 @@ import fs from 'node:fs'
 import path from 'node:path'
 import { fileURLToPath, pathToFileURL } from 'node:url'
 
-const SENTINEL_START = '# >>> dsh-llm-retry-upstream-400 (managed by scripts/install.mjs)'
-const SENTINEL_END = '# <<< dsh-llm-retry-upstream-400'
 const PLUGIN_ID = 'llm-retry-upstream-400'
+const PLUGIN_PACKAGE = 'dsh-llm-retry-upstream-400'
+const SENTINEL_START = `# >>> ${PLUGIN_PACKAGE} (managed by scripts/install.mjs)`
+const SENTINEL_END = `# <<< ${PLUGIN_PACKAGE}`
 
 const here = path.dirname(fileURLToPath(import.meta.url))
 const checkout = path.resolve(here, '..')
@@ -30,6 +44,13 @@ function parseArgs(argv) {
     profileDir: process.env.DSH_PROFILE_DIR ?? '',
     delayMs: 5000,
     maxRetries: 12,
+    idleDelayMs: 10_000,
+    requestDelayMs: 60_000,
+    serverDelayMs: 120_000,
+    requestMaxRetries: 10,
+    serverMaxRetries: 6,
+    probe: true,
+    mode: 'auto',
     uninstall: false,
     dryRun: false,
     emit: '',
@@ -42,37 +63,134 @@ function parseArgs(argv) {
     else if (arg === '--profile-dir') options.profileDir = argv[++i]
     else if (arg === '--delay-ms') options.delayMs = Number(argv[++i])
     else if (arg === '--max-retries') options.maxRetries = Number(argv[++i])
+    else if (arg === '--idle-delay-ms') options.idleDelayMs = Number(argv[++i])
+    else if (arg === '--request-delay-ms') options.requestDelayMs = Number(argv[++i])
+    else if (arg === '--server-delay-ms') options.serverDelayMs = Number(argv[++i])
+    else if (arg === '--request-max-retries') options.requestMaxRetries = Number(argv[++i])
+    else if (arg === '--server-max-retries') options.serverMaxRetries = Number(argv[++i])
+    else if (arg === '--no-probe') options.probe = false
+    else if (arg === '--mode') options.mode = String(argv[++i])
     else if (arg === '--help' || arg === '-h') {
       console.log(fs.readFileSync(fileURLToPath(import.meta.url), 'utf8').split('*/')[0])
       process.exit(0)
     } else throw new Error(`unknown argument "${arg}"`)
   }
   if (!options.profileDir && !options.emit) throw new Error('set DSH_PROFILE_DIR or pass --profile-dir <dir>')
-  if (!Number.isFinite(options.delayMs) || options.delayMs < 0) throw new Error('--delay-ms must be >= 0')
+  if (!['auto', 'bundle', 'file'].includes(options.mode)) throw new Error('--mode must be auto, bundle, or file')
+  for (const [flag, value] of [
+    ['--delay-ms', options.delayMs],
+    ['--idle-delay-ms', options.idleDelayMs],
+    ['--request-delay-ms', options.requestDelayMs],
+    ['--server-delay-ms', options.serverDelayMs],
+  ]) {
+    if (!Number.isFinite(value) || value < 0) throw new Error(`${flag} must be >= 0`)
+  }
   if (!Number.isSafeInteger(options.maxRetries) || options.maxRetries < 0) throw new Error('--max-retries must be a non-negative integer')
+  if (!Number.isSafeInteger(options.requestMaxRetries) || options.requestMaxRetries < 0) throw new Error('--request-max-retries must be a non-negative integer')
+  if (!Number.isSafeInteger(options.serverMaxRetries) || options.serverMaxRetries < 0) throw new Error('--server-max-retries must be a non-negative integer')
   return options
 }
 
-/** Render the managed patch block for the given options. */
-function renderBlock(options) {
+/** Read the installed bundle's manifest from a profile, or undefined when it is not a dependency yet. */
+function installedBundle(profileDir) {
+  const dir = path.join(profileDir, 'node_modules', PLUGIN_PACKAGE)
+  const manifestPath = path.join(dir, 'package.json')
+  if (!fs.existsSync(manifestPath)) return undefined
+  const manifest = JSON.parse(fs.readFileSync(manifestPath, 'utf8'))
+  const bundle = manifest.dsh?.bundle
+  if (typeof bundle !== 'object' || bundle === null) return undefined
+  const files = typeof bundle.patch === 'string' ? [bundle.patch] : bundle.patch
+  const patches = (Array.isArray(files) ? files : []).map((file) => path.join(dir, file))
+  if (patches.length === 0 || !patches.every((file) => fs.existsSync(file))) return undefined
+  const declaresRow = patches.some((file) => new RegExp(`^\\s*-?\\s*id:\\s*${PLUGIN_ID}\\s*$`, 'm').test(fs.readFileSync(file, 'utf8')))
+  if (!declaresRow) throw new Error(`${PLUGIN_PACKAGE} is installed but its bundle patch does not declare the "${PLUGIN_ID}" row`)
+  return { dir, manifest, patchDir: patches[0] }
+}
+
+function resolveMode(options) {
+  if (options.mode !== 'auto') return options.mode
+  if (options.emit) return 'file'
+  return installedBundle(options.profileDir) === undefined ? 'file' : 'bundle'
+}
+
+/** Render the config body of the managed row at one indentation level. */
+function renderConfig(indent, options) {
+  return [
+    `${indent}enabled: true`,
+    `${indent}prepend: true`,
+    `${indent}# upstream-400: gateway upstream hiccup → 400 Upstream error (request id: ...)`,
+    `${indent}delayMs: ${options.delayMs}`,
+    `${indent}maxRetries: ${options.maxRetries}`,
+    `${indent}statuses: [400]`,
+    `${indent}codes: [INVALID_REQUEST]`,
+    `${indent}matchPattern: 'upstream\\s+error\\s*\\(\\s*request\\s*id'`,
+    `${indent}# pi-ai stream idle timeout after ...ms`,
+    `${indent}idleTimeout:`,
+    `${indent}  enabled: true`,
+    `${indent}  delayMs: ${options.idleDelayMs}`,
+    `${indent}  maxRetries: ${options.maxRetries}`,
+    `${indent}  codes: [TIMEOUT, TRANSPORT, PI_AI_ERROR]`,
+    `${indent}  matchPattern: 'idle[\\s_-]*time[\\s_-]*out'`,
+    `${indent}# Request timed out: wait, then let the network probe decide`,
+    `${indent}requestTimeout:`,
+    `${indent}  enabled: true`,
+    `${indent}  delayMs: ${options.requestDelayMs}`,
+    `${indent}  maxRetries: ${options.requestMaxRetries}`,
+    `${indent}  codes: [TIMEOUT, TRANSPORT, PI_AI_ERROR]`,
+    `${indent}  matchPattern: 'request[\\s_-]*tim(?:e|ed)?[\\s_-]*out'`,
+    `${indent}  probe: ${options.probe}`,
+    `${indent}# provider-side 5xx`,
+    `${indent}serverError:`,
+    `${indent}  enabled: true`,
+    `${indent}  delayMs: ${options.serverDelayMs}`,
+    `${indent}  maxRetries: ${options.serverMaxRetries}`,
+    `${indent}  codes: [SERVER]`,
+    `${indent}  minStatus: 500`,
+    `${indent}  maxStatus: 599`,
+    `${indent}networkProbe:`,
+    `${indent}  method: auto`,
+    `${indent}  timeoutMs: 3000`,
+    `${indent}  tcpTargets: ['api.deepseek.com:443', '1.1.1.1:443', '223.5.5.5:443']`,
+    `${indent}  pingTargets: ['1.1.1.1', '223.5.5.5', '8.8.8.8']`,
+    `${indent}  dnsHosts: ['www.baidu.com']`,
+  ]
+}
+
+/** Render the managed block for the given mode and options. */
+function renderBlock(options, mode) {
   const entry = path.join(checkout, 'lib', 'index.js')
   if (!fs.existsSync(entry)) throw new Error(`plugin entry not found: ${entry}`)
-  const pluginUrl = pathToFileURL(entry).href
-  return [
-    SENTINEL_START,
-    '- insert:',
-    `    - id: ${PLUGIN_ID}`,
-    `      name: '${pluginUrl}'`,
-    '      config:',
-    '        enabled: true',
-    `        delayMs: ${options.delayMs}`,
-    `        maxRetries: ${options.maxRetries}`,
-    '        statuses: [400]',
-    '        codes: [INVALID_REQUEST]',
-    "        matchPattern: 'upstream\\s+error\\s*\\(\\s*request\\s*id'",
-    SENTINEL_END,
-    '',
-  ].join('\n')
+
+  if (mode === 'file') {
+    const pluginUrl = pathToFileURL(entry).href
+    return [
+      SENTINEL_START,
+      '# file: URL row — no pnpm, no package install; the loader imports this checkout directly.',
+      '- insert:',
+      `    - id: ${PLUGIN_ID}`,
+      `      name: '${pluginUrl}'`,
+      '      config:',
+      ...renderConfig('        ', options),
+      SENTINEL_END,
+      '',
+    ].join('\n')
+  }
+
+  if (mode === 'bundle') {
+    return [
+      SENTINEL_START,
+      `# Override row for the ${PLUGIN_PACKAGE} bundle layer — the bundle already inserts this id,`,
+      '# so this row only replaces its config. Inserting the id twice would queue it twice.',
+      `- id: ${PLUGIN_ID}`,
+      `  name: ${PLUGIN_PACKAGE}`,
+      '  config:',
+      ...renderConfig('    ', options),
+      SENTINEL_END,
+      '',
+    ].join('\n')
+  }
+
+  throw new Error(`unknown mode ${mode}`)
 }
 
 /** Remove a previously managed block, leaving the rest of the file intact. */
@@ -81,23 +199,47 @@ function stripBlock(text) {
   if (start === -1) return text
   const end = text.indexOf(SENTINEL_END, start)
   const after = end === -1 ? text.length : end + SENTINEL_END.length
-  // Swallow the trailing newline of the managed block, keep everything else.
   const tail = text.slice(after).replace(/^\r?\n/, '')
   return `${text.slice(0, start)}${tail}`.replace(/\s+$/, '\n')
 }
 
 /** True when a hand-written row already owns this plugin id. */
 function hasManualEntry(text) {
-  return new RegExp(String.raw`^\s*-?\s*id:\s*${PLUGIN_ID}\s*$`, 'm').test(text)
+  return new RegExp(`^\\s*-?\\s*id:\\s*${PLUGIN_ID}\\s*$`, 'm').test(text)
+}
+
+/**
+ * Turn a patch file into a base this script can append block rows to.
+ *
+ * A freshly initialized profile ships `cordis.patch.yml` holding a top-level
+ * flow sequence (`[]`) plus comments. Appending `- id: …` after that document is
+ * invalid YAML ("end of the stream or a document separator is expected"), so an
+ * empty document loses its `[]` and keeps only its comments and the managed
+ * block. A file with real entries is returned untouched.
+ *
+ * @param text - the patch file after the managed block was stripped.
+ * @returns the base text to append the managed block to.
+ */
+function prepareBase(text) {
+  const lines = text.split(/\r?\n/)
+  const content = lines.filter((line) => line.trim() !== '' && !line.trim().startsWith('#'))
+  if (content.length === 0) return lines.filter((line) => line.trim().startsWith('#')).join('\n')
+  if (content.length === 1 && content[0].trim() === '[]') {
+    const kept = lines.filter((line) => line.trim() !== '[]')
+    return kept.join('\n').replace(/\s+$/, '')
+  }
+  return text
 }
 
 function main() {
   const options = parseArgs(process.argv.slice(2))
+  const mode = resolveMode(options)
 
   if (options.emit) {
-    fs.mkdirSync(path.dirname(path.resolve(options.emit)), { recursive: true })
-    fs.writeFileSync(path.resolve(options.emit), renderBlock(options), 'utf8')
-    console.log(`wrote overlay patch: ${path.resolve(options.emit)}`)
+    const target = path.resolve(options.emit)
+    fs.mkdirSync(path.dirname(target), { recursive: true })
+    fs.writeFileSync(target, renderBlock(options, 'file'), 'utf8')
+    console.log(`wrote overlay patch: ${target}`)
     return
   }
 
@@ -113,17 +255,17 @@ function main() {
         `a row with id "${PLUGIN_ID}" already exists in ${patchPath} outside the managed block; remove it first`,
       )
     }
-    if (updated.trim() === '' ) updated = '\n'
-    updated = `${updated.replace(/\s+$/, '')}\n\n${renderBlock(options)}`
+    const base = prepareBase(updated)
+    updated = `${base.replace(/\s+$/, '')}\n\n${renderBlock(options, mode)}`
   }
 
   if (updated === original) {
-    console.log(`nothing to do: ${patchPath} already has the expected row`)
+    console.log(`nothing to do: ${patchPath} already has the expected ${mode} row`)
     return
   }
 
   if (options.dryRun) {
-    console.log(`--- ${patchPath} (dry run) ---`)
+    console.log(`--- ${patchPath} (${mode} mode, dry run) ---`)
     console.log(updated)
     return
   }
@@ -133,11 +275,14 @@ function main() {
   fs.writeFileSync(backup, original, 'utf8')
   fs.writeFileSync(patchPath, updated, 'utf8')
 
-  console.log(`${options.uninstall ? 'removed' : 'installed'} ${PLUGIN_ID}`)
+  console.log(`${options.uninstall ? 'removed' : `installed (${mode} mode)`} ${PLUGIN_ID}`)
   console.log(`  profile patch: ${patchPath}`)
   console.log(`  backup:        ${backup}`)
   if (!options.uninstall) {
     console.log(`  delay:         ${options.delayMs}ms x up to ${options.maxRetries} retries per step`)
+    if (mode === 'bundle') {
+      console.log(`  bundle:        ${PLUGIN_PACKAGE} in ${options.profileDir}\\node_modules (its own patch layer inserts the row)`)
+    }
     console.log('The running profile hot-reloads the patch; restart the app if the plugin does not appear.')
   }
 }
