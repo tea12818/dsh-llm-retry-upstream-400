@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-retry-upstream-400",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
   "description": "Retry a failed DSH model request after transient upstream failures (400 upstream, pi-ai idle timeout, request timeout with a network probe, HTTP 5xx)",
   "type": "module",
@@ -12,6 +12,7 @@
   "files": [
     "lib/index.js",
     "cordis.patch.yml",
+    "scripts",
     "README.md"
   ],
   "dsh": {
@@ -20,10 +21,10 @@
     }
   },
   "scripts": {
-    "test": "node test/plugin.test.mjs && node test/integration.test.mjs",
+    "test": "node test/package.test.mjs && node test/plugin.test.mjs && node test/integration.test.mjs",
     "validate-patch": "node scripts/validate-patch.mjs",
-    "install": "node scripts/install.mjs",
-    "uninstall": "node scripts/install.mjs --uninstall"
+    "patch": "node scripts/install.mjs",
+    "patch:remove": "node scripts/install.mjs --uninstall"
   },
   "keywords": [
     "dsh",
@@ -35,8 +36,5 @@
   "engines": {
     "node": ">=20"
   },
-  "license": "MIT",
-  "peerDependencies": {
-    "@deepseek-ai/cordis": "^4.0.4"
-  }
+  "license": "MIT"
 }
