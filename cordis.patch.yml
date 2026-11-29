@@ -12,7 +12,7 @@
 #     在 profile 的 cordis.patch.yml 写一条同 id 的 config 覆盖行
 #     （再 insert 一次会 already queued）。
 #
-# 规则优先级：idle-timeout → request-timeout → server-error → upstream-400。
+# 规则优先级：concurrency-limit → idle-timeout → request-timeout → server-error → upstream-400。
 
 - insert:
     - id: llm-retry-upstream-400
@@ -26,6 +26,16 @@
         statuses: [400]
         codes: [INVALID_REQUEST]
         matchPattern: 'upstream\s+error\s*\(\s*request\s*id'
+        # 并发数达上限（concurrency limit / too many concurrent requests / 并发数已达上限）
+        # → 等 60 秒重跑；statuses/codes 为空表示只按文案判定（429/503/无状态都能接住）
+        # provider 若给了 Retry-After（providerRetryAfterMs），取它与本值的较大者，超过 10 分钟则放弃
+        concurrencyLimit:
+          enabled: true
+          delayMs: 60000
+          maxRetries: 8
+          statuses: []
+          codes: []
+          matchPattern: 'concurren(?:cy|t)(?:[\s_-]+[a-z]+){0,3}?[\s_-]+(?:limit|cap|ceiling|quota|exceed(?:ed|s)?|reach(?:ed|es)?|full|too\s+many)|(?:too\s+many|excessive)\s+(?:concurrent|parallel|simultaneous)|(?:max|maximum|limit\s+of)\s+(?:allowed\s+|supported\s+)?(?:concurrent|parallel|simultaneous)|(?:concurrent|parallel)\s+(?:request|requests|connection|connections|call|calls)\s+(?:limit|exceed(?:ed|s)?|reach(?:ed|es)?|full)|并发(?:数|请求数|连接数|任务数|量)?[^。；;,\n]{0,24}?(?:上限|超限|已满|过多|满额|超过|达到)|(?:超出|超过|达到)并发(?:上限|限制)?'
         # pi-ai 流空闲超时：pi-ai stream idle timeout after 300000ms → 等 10 秒重跑
         idleTimeout:
           enabled: true

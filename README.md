@@ -4,29 +4,32 @@
 
 ```
 400: {"message":"Upstream error (request id: 20261105-...)"}   → 等 5 秒重跑
+concurrency limit exceeded / 并发数已达上限                     → 等 60 秒重跑
 pi-ai stream idle timeout after 300000ms                      → 等 10 秒重跑
 Request timed out                                             → 等 60 秒，探通网络才重跑
 500 / 502 / 503 / 504 …（服务端错误）                          → 等 2 分钟重跑
 ```
 
-这些错误都不是“请求本身有错”，但 `@deepseek-ai/dsh-llm-retry` 会按 provider 的 `retryPolicy` 直接放弃：`INVALID_REQUEST` 不在 `retryableCodes` 里，`TIMEOUT`/`SERVER` 虽有重试但只是 500ms 起、指数退避、10 秒封顶的短退避，扛不住这类分钟级抖动。本插件补上这一段恢复逻辑。
+这些错误都不是“请求本身有错”，但 `@deepseek-ai/dsh-llm-retry` 会按 provider 的 `retryPolicy` 直接放弃：`INVALID_REQUEST` 不在 `retryableCodes` 里，`TIMEOUT`/`SERVER` 虽有重试但只是 500ms 起、指数退避、10 秒封顶的短退避，扛不住这类分钟级抖动。并发上限虽然落在 `RATE_LIMIT` 这类默认可重试码上，但它的恢复窗口是“对端腾出一个并行槽位”，按毫秒级指数退避重跑只会立刻再撞上限，也需要本插件这种固定长等待。本插件补上这一段恢复逻辑。
 
 ## 工作方式
 
 `agent/request-error` 是 agent loop 在一步模型请求以失败终态结束时的瀑布流扩展点：监听器返回 `{ kind: 'retry' }` 且不调用 `next()`，loop 就会在同一个未关闭的轮次里重跑失败的步骤（沿用同一份持久化历史）。
 
-本插件只注册一个监听器，带四条规则，**按顺序取第一条命中**：
+本插件只注册一个监听器，带五条规则，**按顺序取第一条命中**：
 
 | 优先级 | 规则 id | 匹配 | 等待 | 额外条件 |
 | --- | --- | --- | --- | --- |
-| 1 | `idle-timeout` | 消息匹配 `idle time out`（`pi-ai stream idle timeout after 300000ms`） | `10000ms` | 无 |
-| 2 | `request-timeout` | 消息匹配 `request timed out` / `request timeout` | `60000ms` | 等待后探网络，探不通**不重试** |
-| 3 | `server-error` | HTTP 5xx（先取失败事实的 `status`，没有则从消息文本反推） | `120000ms` | 无 |
-| 4 | `upstream-400` | 消息命中 `upstream error (request id`，且码是 `INVALID_REQUEST`、状态是 400 | `5000ms` | 无 |
+| 1 | `concurrency-limit` | 消息命中并发上限文案（`concurrency limit exceeded`、`too many concurrent requests`、`并发数已达上限` …） | `60000ms` | 默认不看状态码/失败码，只按文案 |
+| 2 | `idle-timeout` | 消息匹配 `idle time out`（`pi-ai stream idle timeout after 300000ms`） | `10000ms` | 码 ∈ TIMEOUT/TRANSPORT/PI_AI_ERROR |
+| 3 | `request-timeout` | 消息匹配 `request timed out` / `request timeout` | `60000ms` | 等待后探网络，探不通**不重试** |
+| 4 | `server-error` | HTTP 5xx（先取失败事实的 `status`，没有则从消息文本反推） | `120000ms` | 无 |
+| 5 | `upstream-400` | 消息命中 `upstream error (request id`，且码是 `INVALID_REQUEST`、状态是 400 | `5000ms` | 无 |
 
 匹配细节：
 
 - 消息匹配是**大小写不敏感正则**，默认源串可在 `matchPattern` 里改（网关换文案时改这里）。
+- `concurrency-limit` 排在最前，是因为“并发上限”的文案经常同时带上 `429`、`invalid request` 甚至 `5xx`，落在别的规则里：被 `request-timeout` 抢走会在探通网络后立刻重撞上限，被 `server-error` 抢走则要白等两分钟。它默认 `statuses: []` / `codes: []`（只按文案判定），因为同一句话会以 429（`RATE_LIMIT`）、503、甚至没有状态码的形式到达；想收紧就配 `statuses: [429]` 或 `codes: [RATE_LIMIT]`，配了之后状态存在且不在列表里才拒绝，状态缺失仍然放行。
 - `idle-timeout` / `request-timeout` 还要求失败码属于 `TIMEOUT`、`TRANSPORT`、`PI_AI_ERROR` 之一——pi-ai 的 `classifyPiAiError` 把 `time(?:d)?\s*out` 归为 `TIMEOUT`，把流提前结束归为 `TRANSPORT`，把未识别错误归为 `PI_AI_ERROR`，所以这三类都能接住；`codes: []` 可关掉码过滤。
 - `server-error` 的判定：**有状态就用状态**（`500 ≤ status ≤ 599`），没状态才退回看失败码是不是 `SERVER`。这条写死成“状态优先”，是为了避免把一条 400 但文案里带 `5000 tokens` 的请求当成服务端错误重试两分钟。
 - `upstream-400` 保持原行为：状态缺失时仍按文案放行（有些适配器会丢 status，严格要求会漏掉本插件存在的理由），只有“状态存在且不是 400”才拒绝。
@@ -34,15 +37,17 @@ Request timed out                                             → 等 60 秒，�
 命中之后：
 
 1. 先发一条 `warn` 日志（规则名、provider、turn/step、第几次、上限、等待毫秒数）；
-2. 等待 `delayMs`，**可被轮次取消或插件卸载立即打断**；
-3. `request-timeout` 额外跑一次网络探测（见下），探测不通就 `next()` 把失败交回下游处理路径；
-4. 等待结束且未取消、探测通过，返回 `{ kind: 'retry' }`。
+2. 若失败事实里带 provider 给的 `providerRetryAfterMs`（`Retry-After`），等待时长取它与规则 `delayMs` 的**较大者**——provider 更清楚自己的恢复窗口，本插件不替它提前重试；
+3. 若这个提示超过 10 分钟（`MAX_PROVIDER_RETRY_AFTER_MS`），不等待、不消耗重试预算，直接 `next()` 交给下游：不能被一个异常的头把轮次挂住几小时；
+4. 等待 `delayMs`，**可被轮次取消或插件卸载立即打断**；
+5. `request-timeout` 额外跑一次网络探测（见下），探测不通就 `next()` 把失败交回下游处理路径；
+6. 等待结束且未取消、探测通过，返回 `{ kind: 'retry' }`。
 
 其余任何失败都原样交给下一个监听器（`next()`），不影响既有策略。
 
-重试预算按 `${规则}:${会话}:${轮次}:${步骤}` 分别计数，所以同一 step 上的 5xx 重试不会吃掉 idle-timeout 的配额。默认预算：`upstream-400` 12 次、`idle-timeout` 12 次、`request-timeout` 10 次、`server-error` 6 次（≈ 60s / 120s / 10min / 12min）。预算耗尽后插件把失败交回下游，由原来的错误处理路径收尾，不会无限重试。
+重试预算按 `${规则}:${会话}:${轮次}:${步骤}` 分别计数，所以同一 step 上的 5xx 重试不会吃掉 idle-timeout 的配额。默认预算：`concurrency-limit` 8 次（≈ 8min）、`upstream-400` 12 次、`idle-timeout` 12 次、`request-timeout` 10 次、`server-error` 6 次（≈ 60s / 120s / 10min / 12min）。预算耗尽后插件把失败交回下游，由原来的错误处理路径收尾，不会无限重试。
 
-**监听器默认 prepend**：排在 `dsh-llm-retry` 之前。原因是 `dsh-llm-retry` 对 `TIMEOUT`/`SERVER` 有自己的短退避策略，若它先跑就会用 500ms×5 的重试抢走这些失败，本插件的分钟级等待永远轮不到。prepend 之后，本插件只接管自己声明的那几种形态，其余失败 `next()` 下去照旧交给它。`prepend: false` 可退回原来的顺序。
+**监听器默认 prepend**：排在 `dsh-llm-retry` 之前。原因是 `dsh-llm-retry` 对 `RATE_LIMIT`/`TIMEOUT`/`SERVER` 有自己的短退避策略，若它先跑就会用 500ms×5 的重试抢走这些失败，本插件的分钟级等待永远轮不到。prepend 之后，本插件只接管自己声明的那几种形态，其余失败 `next()` 下去照旧交给它。`prepend: false` 可退回原来的顺序。
 
 插件不产生任何模型可见内容：没有提示词片段、没有工具、没有会话事件，重试对模型不可见，请求前缀保持可复用。
 
@@ -165,6 +170,28 @@ node_modules/dsh-llm-retry-upstream-400 install: Error: Cannot find module
 | `codes` | `['INVALID_REQUEST']` | `upstream-400` 参与的失败码；空数组不按码过滤。 |
 | `matchPattern` | `upstream\s+error\s*\(\s*request\s*id` | `upstream-400` 的正则源串。 |
 
+### `concurrencyLimit`
+
+| 键 | 默认值 | 说明 |
+| --- | --- | --- |
+| `enabled` | `true` | 关掉后并发上限不再被本插件接管（会落回 `dsh-llm-retry` 的短退避）。 |
+| `delayMs` | `60000` | 重跑前等待（一分钟）。对端腾出并行槽位通常在秒级，但按分钟等一次比毫秒级连撞更省配额。 |
+| `maxRetries` | `8` | 重试上限（≈ 8 分钟）。 |
+| `statuses` | `[]` | 可选的状态码白名单；**默认空 = 不看状态码**。 |
+| `codes` | `[]` | 可选的失败码白名单；**默认空 = 不看失败码**。 |
+| `matchPattern` | 见下 | 并发上限文案的正则源串。 |
+
+默认 `matchPattern` 覆盖这些写法（大小写不敏感）：
+
+```
+concurrency limit exceeded            provider concurrency cap reached
+too many concurrent requests          maximum concurrent requests reached
+concurrent requests limit (10)        并发数已达上限
+您的并发数已超过限制                    已达并发上限
+```
+
+它**不会**误吞别的形态：`rate limit exceeded`（普通限流）、`upstream error (request id`、`Request timed out`、`500: internal error` 都不匹配，仍由各自规则接管。
+
 ### `idleTimeout`
 
 | 键 | 默认值 | 说明 |
@@ -207,9 +234,11 @@ node_modules/dsh-llm-retry-upstream-400 install: Error: Cannot find module
 | `pingTargets` | `['1.1.1.1','223.5.5.5','8.8.8.8']` | ICMP 目标。 |
 | `dnsHosts` | `['www.baidu.com']` | DNS 探测目标。 |
 
-未知键、越界数值、非法正则、非法 `host:port`、`minStatus >= maxStatus` 都会让插件在加载时报错，而不是静默忽略。嵌套节的未知键也会单独报出完整路径，例如 `unknown key "idleTimeout.delay"`。
+未知键、越界数值、非法正则、非法 `host:port`、`minStatus >= maxStatus` 都会让插件在加载时报错，而不是静默忽略。嵌套节的未知键也会单独报出完整路径，例如 `unknown key "idleTimeout.delay"`、`unknown key "concurrencyLimit.delay"`。
 
-只写顶层那四条旧键时行为完全不变（`delayMs`/`maxRetries`/`statuses`/`codes`/`matchPattern` 仍只作用于 `upstream-400`），新规则按各自默认值生效。
+只写顶层那五条旧键时行为完全不变（`delayMs`/`maxRetries`/`statuses`/`codes`/`matchPattern` 仍只作用于 `upstream-400`），新规则按各自默认值生效。
+
+`providerRetryAfterMs`（provider 从 `Retry-After` 头读出的毫秒数）不是配置项，而是失败事实自带的字段：任何一条规则命中时，等待时长都会取 `max(规则 delayMs, providerRetryAfterMs)`；超过 600000ms（10 分钟）的上限则直接放弃重试、交给下游，且不消耗重试预算。
 
 ## 与 `dsh-llm-retry` 的关系
 
@@ -217,7 +246,7 @@ node_modules/dsh-llm-retry-upstream-400 install: Error: Cannot find module
 
 - 目标错误码不在 provider 的 `retryableCodes` 里 → `dsh-llm-retry` 会 `next()` 放弃，本插件在它之前就已接手。
 - provider 配置成 `mode: always` → 本插件仍先跑；它不认的失败原样 `next()` 下去，由 `always` 策略继续。
-- 对 `TIMEOUT`/`SERVER` 这类两边都想要的失败，prepend 保证本插件的分钟级等待优先；想交回 `dsh-llm-retry` 的指数退避，把对应规则 `enabled: false` 即可。
+- 对 `RATE_LIMIT`/`TIMEOUT`/`SERVER` 这类两边都想要的失败，prepend 保证本插件的分钟级等待优先；想交回 `dsh-llm-retry` 的指数退避，把对应规则 `enabled: false` 即可（并发上限就是典型例子：关掉 `concurrencyLimit.enabled` 后它会退回 `RATE_LIMIT` 的短退避）。
 - 也可以不用本插件，直接把 provider 的 `retryableCodes` 加上 `INVALID_REQUEST`、把 `backoff` 调大；代价是所有 400（模型不存在、参数错误等）都会被重试，而且没有一个“探不通网络就不重试”的闸门。
 
 ## 验证
@@ -226,10 +255,10 @@ node_modules/dsh-llm-retry-upstream-400 install: Error: Cannot find module
 # 打包契约：files 覆盖运行时文件、无安装期脚本、零运行时依赖（7 项）
 node test/package.test.mjs
 
-# 单元测试：默认值、规则分类、各自预算、网络探测策略、取消、卸载、非法配置（29 项）
+# 单元测试：默认值、规则分类、各自预算、网络探测策略、取消、卸载、非法配置（36 项）
 node test/plugin.test.mjs
 
-# 集成测试：在真实 Cordis 运行时上挂载插件并派发 agent/request-error 瀑布流（10 项）
+# 集成测试：在真实 Cordis 运行时上挂载插件并派发 agent/request-error 瀑布流（12 项）
 node test/integration.test.mjs
 
 # 三者连跑
@@ -245,32 +274,36 @@ node scripts/validate-patch.mjs "$env:DSH_PROFILE_DIR\cordis.patch.yml" --expect
 
 ```
 llm-retry-upstream-400: upstream 400 from provider "yjs" at turn 1 step 1; retry 1/12 in 5000ms
+llm-retry-upstream-400: provider concurrency limit from provider "yjs" at turn 1 step 1; retry 1/8 in 60000ms
 llm-retry-upstream-400: pi-ai stream idle timeout from provider "yjs" at turn 1 step 1; retry 1/12 in 10000ms
 llm-retry-upstream-400: request timed out from provider "yjs" at turn 1 step 1; retry 1/10 in 60000ms, the network probe gates the retry
 llm-retry-upstream-400: server-side failure from provider "yjs" at turn 1 step 1; retry 1/6 in 120000ms
 llm-retry-upstream-400: network reachable via tcp api.deepseek.com:443; retrying the request-timeout failure
 llm-retry-upstream-400: network probe failed after the 60000ms wait (tcp api.deepseek.com:443 → fail, ping 1.1.1.1 → fail, dns www.baidu.com → fail); delegating the failure without retrying
+llm-retry-upstream-400: provider asked to wait 3600000ms for the concurrency-limit failure of provider "yjs", beyond the 600000ms ceiling; delegating instead of retrying
 ```
 
 ## 文件结构
 
 | 路径 | 作用 |
 | --- | --- |
-| `lib/index.js` | 插件本体（纯 ESM，零依赖）：配置校验、四条规则、可取消等待、网络探测、重试决策 |
+| `lib/index.js` | 插件本体（纯 ESM，零依赖）：配置校验、五条规则、可取消等待、网络探测、重试决策 |
 | `package.json` | 包身份 + `dsh.bundle.patch` 声明——插件管理器据此把它当成可安装的组合包；不含安装期 lifecycle 脚本 |
 | `cordis.patch.yml` | bundle 层：安装后被 app-boot 拼进组合的那一条 insert 行（按包名解析） |
 | `scripts/install.mjs` | 手动写/摘 profile patch 层的受管块（`npm run patch`）；自动识别 bundle 模式（覆盖行）与 file 模式（`file:` URL 行），自动备份。**不是**安装期钩子，装包时不会执行 |
-| `scripts/validate-patch.mjs` | 离线校验 patch 结构与插件行（bundle 行与 file 行都校验） |
+| `scripts/validate-patch.mjs` | 离线校验 patch 结构与插件行（bundle 行与 file 行都校验）；配置校验直接调用插件自己的 `normalizeConfig`，schema 不会与运行时脱节 |
 | `test/package.test.mjs` | 打包契约测试（7 项）：`files` 覆盖运行时文件、无安装期脚本、零运行时依赖 |
-| `test/plugin.test.mjs` | 单元测试（29 项） |
-| `test/integration.test.mjs` | 真实 Cordis 运行时集成测试（10 项） |
+| `test/plugin.test.mjs` | 单元测试（36 项） |
+| `test/integration.test.mjs` | 真实 Cordis 运行时集成测试（12 项） |
 | `tools/asar.mjs` | 从 `app.asar` 列举/抽取参考文件的小工具 |
 
 ## 已知边界
 
 - 只在 agent loop 的步骤边界重试；直接调用 `ctx.llm.stream()` 的消费者仍是单次尝试。
 - 重启进程后重试预算清零（计数保存在内存里），一次崩溃的轮次本来也不会被恢复执行。
-- 匹配的是消息文本、失败码与状态码；网关若改变错误文案，需要调整对应的 `matchPattern`。
+- 匹配的是消息文本、失败码与状态码；网关若改变错误文案，需要调整对应的 `matchPattern`。`concurrency-limit` 尤其依赖文案：它只认“并发”语义，普通限流（`rate limit exceeded`）不在其中，需要时把它的 `matchPattern` 扩写或改用 `codes`/`statuses` 收窄。
+- `concurrency-limit` 是“等一分钟再试”，不是排队：provider 若把并发上限和长恢复窗口一起给出，本插件按 `providerRetryAfterMs` 取较大值等待，但最长只等到 10 分钟；超过就放弃，让失败的轮次正常收尾。
+- 反过来说，provider 的 `Retry-After` 小于规则 `delayMs` 时不会被采纳（取较大值），所以并发上限永远至少等一分钟；觉得太久就把 `concurrencyLimit.delayMs` 调小。
 - `server-error` 覆盖 5xx 全段，包含 `504`；若某个 provider 用 5xx 表达不可重试的语义，把该规则关掉或用 `minStatus`/`maxStatus` 收窄。
 - 网络探测只回答“本机能不能上网”，不判断**目标 provider 是否可达**；需要更强的判断就把 `tcpTargets` 换成 provider 的域名与端口。
 - `ping` 策略依赖系统 `ping` 二进制（Windows 用 `-n/-w`，POSIX 用 `-c/-W`）；容器里没有 `ping` 时该策略恒为 fail，`auto` 会自动落到 TCP/DNS。

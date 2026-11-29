@@ -122,12 +122,47 @@ test('a disabled plugin registers no listener', async () => {
 function fastConfig(overrides = {}) {
   return {
     delayMs: 5,
+    concurrencyLimit: { delayMs: 5 },
     idleTimeout: { delayMs: 5 },
     requestTimeout: { delayMs: 5, probe: false },
     serverError: { delayMs: 5 },
     ...overrides,
   }
 }
+
+test('retries a provider concurrency ceiling on the real waterfall', async () => {
+  const ctx = new Context()
+  const fiber = ctx.plugin(plugin, fastConfig())
+  await fiber
+
+  const started = Date.now()
+  const decision = await ctx.waterfall(ctx, 'agent/request-error', payload({
+    failure: { message: 'concurrency limit exceeded', code: 'RATE_LIMIT', status: 429 },
+  }), () => ({ kind: 'downstream' }))
+
+  assert.deepEqual(decision, { kind: 'retry' })
+  assert.ok(Date.now() - started >= 4, 'waited the concurrency-limit delay before deciding')
+  await fiber.dispose()
+})
+
+test('a concurrency ceiling honours the provider retry-after hint', async () => {
+  const ctx = new Context()
+  const fiber = ctx.plugin(plugin, fastConfig())
+  await fiber
+
+  const started = Date.now()
+  const decision = await ctx.waterfall(ctx, 'agent/request-error', payload({
+    failure: {
+      message: 'too many concurrent requests',
+      code: 'RATE_LIMIT',
+      providerRetryAfterMs: 20,
+    },
+  }), () => ({ kind: 'downstream' }))
+
+  assert.deepEqual(decision, { kind: 'retry' })
+  assert.ok(Date.now() - started >= 18, 'waited the provider hint rather than the 5ms rule delay')
+  await fiber.dispose()
+})
 
 test('retries the pi-ai stream idle timeout shape', async () => {
   const ctx = new Context()

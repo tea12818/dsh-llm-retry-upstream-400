@@ -236,11 +236,138 @@ test('normalizeConfig defaults the new rules to 10s / 60s / 120s', () => {
   assert.equal(config.serverError.maxStatus, 599)
   assert.equal(config.prepend, true)
   assert.deepEqual(config.rules.map((rule) => rule.id), [
+    RULE.concurrencyLimit,
     RULE.idleTimeout,
     RULE.requestTimeout,
     RULE.serverError,
     RULE.upstream400,
   ])
+})
+
+test('the concurrency rule waits one minute and leaves its filters open by default', () => {
+  const config = normalizeConfig(undefined)
+  assert.equal(config.concurrencyLimit.delayMs, 60_000)
+  assert.equal(config.concurrencyLimit.maxRetries, 8)
+  assert.deepEqual(config.concurrencyLimit.statuses, [], 'status is not used to select the shape')
+  assert.deepEqual(config.concurrencyLimit.codes, [], 'code is not used to select the shape')
+  assert.throws(
+    () => normalizeConfig({ concurrencyLimit: { delay: 1000 } }),
+    /unknown key "concurrencyLimit.delay"/,
+  )
+  assert.throws(() => normalizeConfig({ concurrencyLimit: { delayMs: -1 } }), /concurrencyLimit\.delayMs/)
+  assert.throws(() => normalizeConfig({ concurrencyLimit: { matchPattern: '(' } }), /concurrencyLimit\.matchPattern/)
+})
+
+test('selectRule recognizes the provider concurrency ceiling in several wordings', () => {
+  const config = normalizeConfig(undefined)
+  const ruleOf = (message, extra = { code: 'RATE_LIMIT' }) => selectRule({ message, ...extra }, config)?.id
+
+  assert.equal(ruleOf('concurrency limit exceeded'), RULE.concurrencyLimit)
+  assert.equal(ruleOf('Concurrency Limit Exceeded'), RULE.concurrencyLimit)
+  assert.equal(ruleOf('too many concurrent requests'), RULE.concurrencyLimit)
+  assert.equal(ruleOf('maximum concurrent requests reached'), RULE.concurrencyLimit)
+  assert.equal(ruleOf('provider concurrency cap reached'), RULE.concurrencyLimit)
+  assert.equal(ruleOf('并发数已达上限'), RULE.concurrencyLimit)
+  assert.equal(ruleOf('已达并发上限'), RULE.concurrencyLimit)
+  assert.equal(ruleOf('您的并发数已超过限制'), RULE.concurrencyLimit)
+
+  // A plain rate limit is not a concurrency ceiling: it stays with dsh-llm-retry.
+  assert.equal(ruleOf('429: rate limit exceeded'), undefined)
+  assert.equal(ruleOf('Rate limit exceeded'), undefined)
+  // Nor does the new rule steal the shapes the other rules own.
+  assert.equal(ruleOf('upstream error (request id: x)', { code: 'INVALID_REQUEST' }), RULE.upstream400)
+  assert.equal(ruleOf('Request timed out', { code: 'TIMEOUT' }), RULE.requestTimeout)
+  assert.equal(ruleOf('pi-ai stream idle timeout after 300000ms', { code: 'TIMEOUT' }), RULE.idleTimeout)
+  assert.equal(ruleOf('500: internal error', { code: 'SERVER', status: 500 }), RULE.serverError)
+
+  // Configured filters narrow the rule without changing its default shape: a
+  // 500-worded ceiling then falls through to the 5xx rule instead of being dropped.
+  const narrowed = normalizeConfig({ concurrencyLimit: { statuses: [429] } })
+  assert.equal(
+    selectRule({ message: 'concurrency limit exceeded', code: 'SERVICE', status: 500 }, narrowed)?.id,
+    RULE.serverError,
+    'a narrowed concurrency rule hands the remaining shape to the next rule',
+  )
+  assert.equal(selectRule({ message: 'concurrency limit exceeded', code: 'RATE_LIMIT', status: 429 }, narrowed)?.id, RULE.concurrencyLimit)
+  // An absent status never rejects, so adapters that drop it still match.
+  assert.equal(selectRule({ message: 'concurrency limit exceeded', code: 'RATE_LIMIT' }, narrowed)?.id, RULE.concurrencyLimit)
+})
+
+test('the concurrency rule waits its own delay and retries', async () => {
+  const ctx = fakeCtx()
+  apply(ctx, { concurrencyLimit: { delayMs: 25 } })
+  const started = Date.now()
+  const { decision, delegated } = await dispatch(ctx, payload({
+    failure: { message: 'concurrency limit exceeded', code: 'RATE_LIMIT', status: 429 },
+  }))
+  const elapsed = Date.now() - started
+  assert.deepEqual(decision, { kind: 'retry' })
+  assert.equal(delegated, 0)
+  assert.ok(elapsed >= 20, `waited the concurrency-limit delay (${elapsed}ms)`)
+  const [, format, provider, , , retry, max, delay] = ctx.logs.find((entry) => entry[0] === 'warn')
+  assert.match(format, /provider concurrency limit from provider/)
+  assert.equal(provider, 'yjs')
+  assert.equal(retry, 1)
+  assert.equal(max, 8)
+  assert.equal(delay, 25)
+})
+
+test('a disabled concurrency rule stops claiming its failures', () => {
+  const config = normalizeConfig({ concurrencyLimit: { enabled: false } })
+  assert.equal(selectRule({ message: 'concurrency limit exceeded', code: 'RATE_LIMIT' }, config), undefined)
+})
+
+test('a provider retry-after hint raises the wait and is logged', async () => {
+  const ctx = fakeCtx()
+  apply(ctx, { concurrencyLimit: { delayMs: 1 } })
+  const started = Date.now()
+  const { decision } = await dispatch(ctx, payload({
+    failure: {
+      message: 'concurrency limit exceeded',
+      code: 'RATE_LIMIT',
+      providerRetryAfterMs: 25,
+    },
+  }))
+  assert.deepEqual(decision, { kind: 'retry' })
+  assert.ok(Date.now() - started >= 20, 'waited the provider hint, not the rule delay')
+  assert.equal(ctx.logs.find((entry) => entry[0] === 'warn').at(-1), 25, 'logged delay is the provider hint')
+})
+
+test('a provider hint below the rule delay does not shorten the wait', async () => {
+  const ctx = fakeCtx()
+  apply(ctx, { concurrencyLimit: { delayMs: 25 } })
+  const started = Date.now()
+  const { decision } = await dispatch(ctx, payload({
+    failure: {
+      message: 'concurrency limit exceeded',
+      code: 'RATE_LIMIT',
+      providerRetryAfterMs: 1,
+    },
+  }))
+  assert.deepEqual(decision, { kind: 'retry' })
+  assert.ok(Date.now() - started >= 20, 'the rule delay still applies')
+})
+
+test('an absurd provider hint delegates without spending the retry budget', async () => {
+  const ctx = fakeCtx()
+  apply(ctx, { concurrencyLimit: { delayMs: 1, maxRetries: 1 } })
+  const failure = {
+    message: 'concurrency limit exceeded',
+    code: 'RATE_LIMIT',
+    providerRetryAfterMs: 3_600_000,
+  }
+  const first = await dispatch(ctx, payload({ failure }))
+  assert.deepEqual(first.decision, { kind: 'downstream' })
+  assert.equal(first.delegated, 1)
+  const refusal = ctx.logs.at(-1)
+  assert.equal(refusal[0], 'warn')
+  assert.match(refusal[1], /beyond the %dms ceiling/)
+  assert.deepEqual(refusal.slice(2), [3_600_000, RULE.concurrencyLimit, 'yjs', 600_000])
+  // The budget was untouched, so the next normal failure still retries.
+  const second = await dispatch(ctx, payload({
+    failure: { message: 'concurrency limit exceeded', code: 'RATE_LIMIT' },
+  }))
+  assert.deepEqual(second.decision, { kind: 'retry' })
 })
 
 test('normalizeConfig rejects nested typos and out-of-domain values', () => {

@@ -20,6 +20,9 @@ import { fileURLToPath } from 'node:url'
 const here = path.dirname(fileURLToPath(import.meta.url))
 const yamlPath = path.resolve(here, '..', 'ref', 'js-yaml', 'dist', 'js-yaml.mjs')
 const yaml = await import(new URL(`file:///${yamlPath.replaceAll('\\', '/')}`).href)
+// The plugin's own config normalizer is the single source of truth for accepted
+// keys and value domains; importing it keeps this validator from drifting.
+const pluginModule = await import(new URL(`file:///${path.resolve(here, '..', 'lib', 'index.js').replaceAll('\\', '/')}`).href)
 
 const PLUGIN_ID = 'llm-retry-upstream-400'
 const PLUGIN_PACKAGE = 'dsh-llm-retry-upstream-400'
@@ -27,7 +30,6 @@ const PLUGIN_PACKAGE = 'dsh-llm-retry-upstream-400'
 const file = process.argv[2]
 const expectRow = process.argv.includes('--expect-row')
 if (!file) throw new Error('usage: node scripts/validate-patch.mjs <patch.yml> [--expect-row]')
-
 const text = fs.readFileSync(file, 'utf8')
 let entries
 try {
@@ -57,58 +59,19 @@ for (const [index, entry] of (entries ?? []).entries()) {
   }
 }
 
-/** Config keys the plugin accepts at the top level. */
-const CONFIG_KEYS = new Set([
-  'enabled',
-  'prepend',
-  'delayMs',
-  'maxRetries',
-  'statuses',
-  'codes',
-  'matchPattern',
-  'idleTimeout',
-  'requestTimeout',
-  'serverError',
-  'networkProbe',
-])
-
-/** Config keys the plugin accepts inside each nested section. */
-const NESTED_KEYS = {
-  idleTimeout: new Set(['enabled', 'delayMs', 'maxRetries', 'codes', 'matchPattern']),
-  requestTimeout: new Set(['enabled', 'delayMs', 'maxRetries', 'codes', 'matchPattern', 'probe']),
-  serverError: new Set(['enabled', 'delayMs', 'maxRetries', 'codes', 'minStatus', 'maxStatus']),
-  networkProbe: new Set(['method', 'timeoutMs', 'tcpTargets', 'pingTargets', 'dnsHosts']),
-}
-
-function checkDelay(value, where) {
-  if (value === undefined) return
-  if (!Number.isFinite(value) || value < 0) problems.push(`${where} must be a number >= 0`)
-}
-
-function checkRetries(value, where) {
-  if (value === undefined) return
-  if (!Number.isSafeInteger(value) || value < 0) problems.push(`${where} must be a non-negative integer`)
-}
-
+/**
+ * Check one row's config by running the plugin's own normalizer.
+ *
+ * Duplicating the schema here let the validator drift behind the plugin (it
+ * rejected a brand-new rule), so the real normalizer now decides: it reports
+ * unknown keys with their full path and every out-of-domain value.
+ * @param config - the row's `config` mapping.
+ */
 function checkConfig(config) {
-  for (const key of Object.keys(config)) {
-    if (!CONFIG_KEYS.has(key)) problems.push(`unknown plugin config key "${key}"`)
-  }
-  checkDelay(config.delayMs, 'config.delayMs')
-  checkRetries(config.maxRetries, 'config.maxRetries')
-  if (config.prepend !== undefined && typeof config.prepend !== 'boolean') problems.push('config.prepend must be a boolean')
-  for (const [section, allowed] of Object.entries(NESTED_KEYS)) {
-    const value = config[section]
-    if (value === undefined) continue
-    if (value === null || typeof value !== 'object' || Array.isArray(value)) {
-      problems.push(`config.${section} must be a mapping`)
-      continue
-    }
-    for (const key of Object.keys(value)) {
-      if (!allowed.has(key)) problems.push(`unknown plugin config key "${section}.${key}"`)
-    }
-    checkDelay(value.delayMs, `config.${section}.delayMs`)
-    checkRetries(value.maxRetries, `config.${section}.maxRetries`)
+  try {
+    pluginModule.normalizeConfig(config)
+  } catch (error) {
+    problems.push(error.message)
   }
 }
 

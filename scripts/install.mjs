@@ -17,6 +17,7 @@
  *   node scripts/install.mjs                       # auto mode into $DSH_PROFILE_DIR
  *   node scripts/install.mjs --delay-ms 3000       # upstream-400 rule delay
  *   node scripts/install.mjs --max-retries 6       # upstream-400 / idle-timeout budget
+ *   node scripts/install.mjs --concurrency-delay-ms 60000 --concurrency-max-retries 8
  *   node scripts/install.mjs --idle-delay-ms 8000  # pi-ai idle-timeout delay
  *   node scripts/install.mjs --request-delay-ms 45000 --request-max-retries 8
  *   node scripts/install.mjs --server-delay-ms 90000 --server-max-retries 4
@@ -39,11 +40,16 @@ const SENTINEL_END = `# <<< ${PLUGIN_PACKAGE}`
 const here = path.dirname(fileURLToPath(import.meta.url))
 const checkout = path.resolve(here, '..')
 
+/** The plugin's own normalizer: one source of truth for patterns and defaults. */
+const { normalizeConfig } = await import(new URL(`file:///${path.join(checkout, 'lib', 'index.js').replaceAll('\\', '/')}`).href)
+
 function parseArgs(argv) {
   const options = {
     profileDir: process.env.DSH_PROFILE_DIR ?? '',
     delayMs: 5000,
     maxRetries: 12,
+    concurrencyDelayMs: 60_000,
+    concurrencyMaxRetries: 8,
     idleDelayMs: 10_000,
     requestDelayMs: 60_000,
     serverDelayMs: 120_000,
@@ -63,6 +69,8 @@ function parseArgs(argv) {
     else if (arg === '--profile-dir') options.profileDir = argv[++i]
     else if (arg === '--delay-ms') options.delayMs = Number(argv[++i])
     else if (arg === '--max-retries') options.maxRetries = Number(argv[++i])
+    else if (arg === '--concurrency-delay-ms') options.concurrencyDelayMs = Number(argv[++i])
+    else if (arg === '--concurrency-max-retries') options.concurrencyMaxRetries = Number(argv[++i])
     else if (arg === '--idle-delay-ms') options.idleDelayMs = Number(argv[++i])
     else if (arg === '--request-delay-ms') options.requestDelayMs = Number(argv[++i])
     else if (arg === '--server-delay-ms') options.serverDelayMs = Number(argv[++i])
@@ -79,15 +87,21 @@ function parseArgs(argv) {
   if (!['auto', 'bundle', 'file'].includes(options.mode)) throw new Error('--mode must be auto, bundle, or file')
   for (const [flag, value] of [
     ['--delay-ms', options.delayMs],
+    ['--concurrency-delay-ms', options.concurrencyDelayMs],
     ['--idle-delay-ms', options.idleDelayMs],
     ['--request-delay-ms', options.requestDelayMs],
     ['--server-delay-ms', options.serverDelayMs],
   ]) {
     if (!Number.isFinite(value) || value < 0) throw new Error(`${flag} must be >= 0`)
   }
-  if (!Number.isSafeInteger(options.maxRetries) || options.maxRetries < 0) throw new Error('--max-retries must be a non-negative integer')
-  if (!Number.isSafeInteger(options.requestMaxRetries) || options.requestMaxRetries < 0) throw new Error('--request-max-retries must be a non-negative integer')
-  if (!Number.isSafeInteger(options.serverMaxRetries) || options.serverMaxRetries < 0) throw new Error('--server-max-retries must be a non-negative integer')
+  for (const [flag, value] of [
+    ['--max-retries', options.maxRetries],
+    ['--concurrency-max-retries', options.concurrencyMaxRetries],
+    ['--request-max-retries', options.requestMaxRetries],
+    ['--server-max-retries', options.serverMaxRetries],
+  ]) {
+    if (!Number.isSafeInteger(value) || value < 0) throw new Error(`${flag} must be a non-negative integer`)
+  }
   return options
 }
 
@@ -113,8 +127,17 @@ function resolveMode(options) {
   return installedBundle(options.profileDir) === undefined ? 'file' : 'bundle'
 }
 
+/** Quote one YAML scalar: single quotes keep backslashes and brackets literal. */
+function quote(value) {
+  return `'${String(value).replaceAll("'", "''")}'`
+}
+
 /** Render the config body of the managed row at one indentation level. */
 function renderConfig(indent, options) {
+  // Patterns and defaults come from the plugin itself, so a new rule or a
+  // retuned default can never leave this writer emitting a stale config.
+  const base = normalizeConfig({})
+  const at = (depth) => indent + '  '.repeat(depth)
   return [
     `${indent}enabled: true`,
     `${indent}prepend: true`,
@@ -123,36 +146,44 @@ function renderConfig(indent, options) {
     `${indent}maxRetries: ${options.maxRetries}`,
     `${indent}statuses: [400]`,
     `${indent}codes: [INVALID_REQUEST]`,
-    `${indent}matchPattern: 'upstream\\s+error\\s*\\(\\s*request\\s*id'`,
+    `${indent}matchPattern: ${quote(base.matchPattern)}`,
+    `${indent}# provider concurrency ceiling: wait a minute, then retry`,
+    `${indent}concurrencyLimit:`,
+    `${at(1)}enabled: true`,
+    `${at(1)}delayMs: ${options.concurrencyDelayMs}`,
+    `${at(1)}maxRetries: ${options.concurrencyMaxRetries}`,
+    `${at(1)}statuses: []`,
+    `${at(1)}codes: []`,
+    `${at(1)}matchPattern: ${quote(base.concurrencyLimit.pattern.source)}`,
     `${indent}# pi-ai stream idle timeout after ...ms`,
     `${indent}idleTimeout:`,
-    `${indent}  enabled: true`,
-    `${indent}  delayMs: ${options.idleDelayMs}`,
-    `${indent}  maxRetries: ${options.maxRetries}`,
-    `${indent}  codes: [TIMEOUT, TRANSPORT, PI_AI_ERROR]`,
-    `${indent}  matchPattern: 'idle[\\s_-]*time[\\s_-]*out'`,
+    `${at(1)}enabled: true`,
+    `${at(1)}delayMs: ${options.idleDelayMs}`,
+    `${at(1)}maxRetries: ${options.maxRetries}`,
+    `${at(1)}codes: [TIMEOUT, TRANSPORT, PI_AI_ERROR]`,
+    `${at(1)}matchPattern: ${quote(base.idleTimeout.pattern.source)}`,
     `${indent}# Request timed out: wait, then let the network probe decide`,
     `${indent}requestTimeout:`,
-    `${indent}  enabled: true`,
-    `${indent}  delayMs: ${options.requestDelayMs}`,
-    `${indent}  maxRetries: ${options.requestMaxRetries}`,
-    `${indent}  codes: [TIMEOUT, TRANSPORT, PI_AI_ERROR]`,
-    `${indent}  matchPattern: 'request[\\s_-]*tim(?:e|ed)?[\\s_-]*out'`,
-    `${indent}  probe: ${options.probe}`,
+    `${at(1)}enabled: true`,
+    `${at(1)}delayMs: ${options.requestDelayMs}`,
+    `${at(1)}maxRetries: ${options.requestMaxRetries}`,
+    `${at(1)}codes: [TIMEOUT, TRANSPORT, PI_AI_ERROR]`,
+    `${at(1)}matchPattern: ${quote(base.requestTimeout.pattern.source)}`,
+    `${at(1)}probe: ${options.probe}`,
     `${indent}# provider-side 5xx`,
     `${indent}serverError:`,
-    `${indent}  enabled: true`,
-    `${indent}  delayMs: ${options.serverDelayMs}`,
-    `${indent}  maxRetries: ${options.serverMaxRetries}`,
-    `${indent}  codes: [SERVER]`,
-    `${indent}  minStatus: 500`,
-    `${indent}  maxStatus: 599`,
+    `${at(1)}enabled: true`,
+    `${at(1)}delayMs: ${options.serverDelayMs}`,
+    `${at(1)}maxRetries: ${options.serverMaxRetries}`,
+    `${at(1)}codes: [SERVER]`,
+    `${at(1)}minStatus: 500`,
+    `${at(1)}maxStatus: 599`,
     `${indent}networkProbe:`,
-    `${indent}  method: auto`,
-    `${indent}  timeoutMs: 3000`,
-    `${indent}  tcpTargets: ['api.deepseek.com:443', '1.1.1.1:443', '223.5.5.5:443']`,
-    `${indent}  pingTargets: ['1.1.1.1', '223.5.5.5', '8.8.8.8']`,
-    `${indent}  dnsHosts: ['www.baidu.com']`,
+    `${at(1)}method: auto`,
+    `${at(1)}timeoutMs: 3000`,
+    `${at(1)}tcpTargets: ['api.deepseek.com:443', '1.1.1.1:443', '223.5.5.5:443']`,
+    `${at(1)}pingTargets: ['1.1.1.1', '223.5.5.5', '8.8.8.8']`,
+    `${at(1)}dnsHosts: ['www.baidu.com']`,
   ]
 }
 

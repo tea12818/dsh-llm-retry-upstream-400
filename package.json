@@ -1,6 +1,6 @@
 {
   "name": "dsh-llm-retry-upstream-400",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "private": true,
   "description": "Retry a failed DSH model request after transient upstream failures (400 upstream, pi-ai idle timeout, request timeout with a network probe, HTTP 5xx)",
   "type": "module",
